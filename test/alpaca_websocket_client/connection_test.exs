@@ -140,8 +140,8 @@ defmodule AlpacaWebsocketClient.ConnectionTest do
         text_frame(~s([{"T":"subscription","trades":["AAPL"],"quotes":[],"bars":["*"]}]))
 
       assert {:ok, new_state} = Connection.handle_frame(frame, state)
-      assert new_state.subscriptions["trades"] == ["AAPL"]
-      assert new_state.subscriptions["bars"] == ["*"]
+      assert MapSet.member?(new_state.subscriptions.trades, "AAPL")
+      assert MapSet.member?(new_state.subscriptions.bars, "*")
     end
   end
 
@@ -366,7 +366,8 @@ defmodule AlpacaWebsocketClient.ConnectionTest do
       api_secret: "test-secret",
       feed: :iex,
       sandbox: false,
-      connection_state: :connecting
+      connection_state: :connecting,
+      subscriptions: AlpacaWebsocketClient.Subscriptions.new()
     ]
 
     merged = Keyword.merge(defaults, overrides)

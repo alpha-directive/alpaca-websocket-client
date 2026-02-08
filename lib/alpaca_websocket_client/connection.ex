@@ -20,7 +20,7 @@ defmodule AlpacaWebsocketClient.Connection do
 
   require Logger
 
-  alias AlpacaWebsocketClient.{Handler, Messages, Parser}
+  alias AlpacaWebsocketClient.{Handler, Messages, Parser, Subscriptions}
 
   alias AlpacaWebsocketClient.Types.{
     Bar,
@@ -43,7 +43,7 @@ defmodule AlpacaWebsocketClient.Connection do
     :sandbox,
     :initial_subscriptions,
     connection_state: :connecting,
-    subscriptions: %{}
+    subscriptions: nil
   ]
 
   @type t :: %__MODULE__{
@@ -54,11 +54,13 @@ defmodule AlpacaWebsocketClient.Connection do
           sandbox: boolean(),
           initial_subscriptions: keyword() | nil,
           connection_state: :connecting | :authenticating | :authenticated | :disconnected,
-          subscriptions: map()
+          subscriptions: Subscriptions.t() | nil
         }
 
   @default_base_url "wss://stream.data.alpaca.markets"
   @sandbox_base_url "wss://stream.data.sandbox.alpaca.markets"
+
+  # -- Public API --
 
   @doc """
   Starts the WebSocket connection process.
@@ -93,7 +95,8 @@ defmodule AlpacaWebsocketClient.Connection do
       feed: feed,
       sandbox: sandbox,
       initial_subscriptions: subscriptions,
-      connection_state: :connecting
+      connection_state: :connecting,
+      subscriptions: Subscriptions.new()
     }
 
     url = build_url(feed, sandbox)
@@ -101,6 +104,66 @@ defmodule AlpacaWebsocketClient.Connection do
     ws_opts = if name, do: [name: name], else: []
 
     WebSockex.start_link(url, __MODULE__, state, ws_opts)
+  end
+
+  @doc """
+  Subscribes to additional symbols on the given channels.
+
+  Computes the delta (only new symbols) and sends a subscribe message
+  if the delta is non-empty.
+
+  ## Examples
+
+      AlpacaWebsocketClient.Connection.subscribe(pid, bars: ["SPY"], trades: ["AAPL"])
+
+  """
+  @spec subscribe(pid() | atom(), keyword()) :: :ok
+  def subscribe(pid, subscriptions) do
+    WebSockex.cast(pid, {:subscribe, subscriptions})
+  end
+
+  @doc """
+  Unsubscribes from symbols on the given channels.
+
+  Computes the delta (only actually-subscribed symbols) and sends an
+  unsubscribe message if the delta is non-empty.
+
+  ## Examples
+
+      AlpacaWebsocketClient.Connection.unsubscribe(pid, quotes: ["*"])
+
+  """
+  @spec unsubscribe(pid() | atom(), keyword()) :: :ok
+  def unsubscribe(pid, subscriptions) do
+    WebSockex.cast(pid, {:unsubscribe, subscriptions})
+  end
+
+  @doc """
+  Returns the current subscription state.
+  """
+  @spec subscriptions(pid() | atom()) :: {:ok, Subscriptions.t()}
+  def subscriptions(pid) do
+    send(pid, {:get_subscriptions, self()})
+
+    receive do
+      {:subscriptions, subs} -> {:ok, subs}
+    after
+      5_000 -> {:error, :timeout}
+    end
+  end
+
+  @doc """
+  Returns true if the connection is authenticated and ready.
+  """
+  @spec connected?(pid() | atom()) :: boolean()
+  def connected?(pid) do
+    send(pid, {:get_connected, self()})
+
+    receive do
+      {:connected, result} -> result
+    after
+      5_000 -> false
+    end
   end
 
   @doc """
@@ -142,6 +205,46 @@ defmodule AlpacaWebsocketClient.Connection do
   def handle_frame(_frame, state), do: {:ok, state}
 
   @impl WebSockex
+  def handle_cast({:subscribe, new_subs}, state) do
+    {updated, delta} = Subscriptions.add(state.subscriptions, new_subs)
+    new_state = %{state | subscriptions: updated}
+
+    if Subscriptions.empty?(delta) do
+      {:ok, new_state}
+    else
+      params = Subscriptions.to_subscribe_params(delta)
+      msg = Messages.subscribe(params)
+      {:reply, {:text, msg}, new_state}
+    end
+  end
+
+  def handle_cast({:unsubscribe, remove_subs}, state) do
+    {updated, delta} = Subscriptions.remove(state.subscriptions, remove_subs)
+    new_state = %{state | subscriptions: updated}
+
+    if Subscriptions.empty?(delta) do
+      {:ok, new_state}
+    else
+      params = Subscriptions.to_subscribe_params(delta)
+      msg = Messages.unsubscribe(params)
+      {:reply, {:text, msg}, new_state}
+    end
+  end
+
+  @impl WebSockex
+  def handle_info({:get_subscriptions, caller}, state) do
+    send(caller, {:subscriptions, state.subscriptions})
+    {:ok, state}
+  end
+
+  def handle_info({:get_connected, caller}, state) do
+    send(caller, {:connected, state.connection_state == :authenticated})
+    {:ok, state}
+  end
+
+  def handle_info(_msg, state), do: {:ok, state}
+
+  @impl WebSockex
   def handle_disconnect(%{reason: reason}, state) do
     Logger.info("WebSocket disconnected: #{inspect(reason)}")
     new_state = %{state | connection_state: :disconnected}
@@ -179,7 +282,8 @@ defmodule AlpacaWebsocketClient.Connection do
 
   defp handle_parsed_message({:subscription, sub_state}, state) do
     Logger.debug("Subscription updated: #{inspect(sub_state)}")
-    {:ok, %{state | subscriptions: sub_state}}
+    new_subs = Subscriptions.from_confirmation(sub_state)
+    {:ok, %{state | subscriptions: new_subs}}
   end
 
   defp handle_parsed_message({:error, code, message}, state) do
