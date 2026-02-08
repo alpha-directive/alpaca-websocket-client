@@ -3,7 +3,8 @@ defmodule AlpacaWebsocketClient.Connection do
   WebSockex-based GenServer that manages the WebSocket connection to Alpaca.
 
   Handles the connection lifecycle: connect, authenticate, subscribe,
-  and dispatch parsed messages to handler callbacks.
+  and dispatch parsed messages to handler callbacks. Supports automatic
+  reconnection with exponential backoff.
 
   ## Options
 
@@ -14,13 +15,17 @@ defmodule AlpacaWebsocketClient.Connection do
     * `:sandbox` — use sandbox URL (default: from config or `false`)
     * `:subscriptions` — initial subscriptions as keyword list
     * `:name` — optional GenServer name
+    * `:reconnect` — enable auto-reconnect (default: `true`)
+    * `:reconnect_initial_delay` — initial backoff delay in ms (default: 500)
+    * `:reconnect_max_delay` — max backoff delay in ms (default: 30_000)
+    * `:reconnect_max_attempts` — max attempts, `:infinity` or integer (default: `:infinity`)
   """
 
   use WebSockex
 
   require Logger
 
-  alias AlpacaWebsocketClient.{Handler, Messages, Parser, Subscriptions}
+  alias AlpacaWebsocketClient.{Handler, Messages, Parser, Reconnect, Subscriptions}
 
   alias AlpacaWebsocketClient.Types.{
     Bar,
@@ -42,6 +47,8 @@ defmodule AlpacaWebsocketClient.Connection do
     :feed,
     :sandbox,
     :initial_subscriptions,
+    :reconnect_state,
+    reconnect_enabled: true,
     connection_state: :connecting,
     subscriptions: nil
   ]
@@ -53,12 +60,16 @@ defmodule AlpacaWebsocketClient.Connection do
           feed: atom(),
           sandbox: boolean(),
           initial_subscriptions: keyword() | nil,
+          reconnect_enabled: boolean(),
+          reconnect_state: Reconnect.t() | nil,
           connection_state: :connecting | :authenticating | :authenticated | :disconnected,
           subscriptions: Subscriptions.t() | nil
         }
 
   @default_base_url "wss://stream.data.alpaca.markets"
   @sandbox_base_url "wss://stream.data.sandbox.alpaca.markets"
+
+  @connection_limit_code 406
 
   # -- Public API --
 
@@ -88,6 +99,22 @@ defmodule AlpacaWebsocketClient.Connection do
     subscriptions = opts[:subscriptions]
     name = opts[:name]
 
+    reconnect_enabled =
+      Keyword.get(opts, :reconnect, config(:reconnect, true))
+
+    reconnect_state =
+      Reconnect.new(
+        initial_delay:
+          Keyword.get(opts, :reconnect_initial_delay, config(:reconnect_initial_delay, 500)),
+        max_delay: Keyword.get(opts, :reconnect_max_delay, config(:reconnect_max_delay, 30_000)),
+        max_attempts:
+          Keyword.get(
+            opts,
+            :reconnect_max_attempts,
+            config(:reconnect_max_attempts, :infinity)
+          )
+      )
+
     state = %__MODULE__{
       handler: handler,
       api_key: api_key,
@@ -95,6 +122,8 @@ defmodule AlpacaWebsocketClient.Connection do
       feed: feed,
       sandbox: sandbox,
       initial_subscriptions: subscriptions,
+      reconnect_enabled: reconnect_enabled,
+      reconnect_state: reconnect_state,
       connection_state: :connecting,
       subscriptions: Subscriptions.new()
     }
@@ -246,16 +275,59 @@ defmodule AlpacaWebsocketClient.Connection do
 
   @impl WebSockex
   def handle_disconnect(%{reason: reason}, state) do
-    Logger.info("WebSocket disconnected: #{inspect(reason)}")
     new_state = %{state | connection_state: :disconnected}
-    Handler.safe_call(state.handler, :handle_disconnect, [reason, %{will_reconnect: false}])
-    {:ok, new_state}
+
+    if state.reconnect_enabled do
+      case Reconnect.next_delay(state.reconnect_state) do
+        {:reconnect, delay, updated_reconnect} ->
+          Logger.info("Scheduling reconnect attempt #{updated_reconnect.attempt} in #{delay}ms")
+
+          Handler.safe_call(state.handler, :handle_disconnect, [
+            reason,
+            %{
+              attempt_number: updated_reconnect.attempt,
+              next_delay: delay,
+              will_reconnect: true
+            }
+          ])
+
+          Process.sleep(delay)
+
+          {:reconnect, %{new_state | reconnect_state: updated_reconnect}}
+
+        {:stop, :max_attempts_reached} ->
+          Logger.error("Max reconnect attempts reached, stopping")
+
+          Handler.safe_call(state.handler, :handle_disconnect, [
+            reason,
+            %{
+              attempt_number: state.reconnect_state.attempt,
+              next_delay: nil,
+              will_reconnect: false
+            }
+          ])
+
+          {:ok, new_state}
+      end
+    else
+      Handler.safe_call(state.handler, :handle_disconnect, [
+        reason,
+        %{attempt_number: 0, next_delay: nil, will_reconnect: false}
+      ])
+
+      {:ok, new_state}
+    end
   end
 
   @impl WebSockex
   def terminate(reason, state) do
     Logger.debug("WebSocket terminating: #{inspect(reason)}")
-    Handler.safe_call(state.handler, :handle_disconnect, [reason, %{will_reconnect: false}])
+
+    Handler.safe_call(state.handler, :handle_disconnect, [
+      reason,
+      %{attempt_number: 0, next_delay: nil, will_reconnect: false}
+    ])
+
     :ok
   end
 
@@ -270,13 +342,31 @@ defmodule AlpacaWebsocketClient.Connection do
   defp handle_parsed_message({:authenticated}, state) do
     Logger.info("Authentication successful")
     new_state = %{state | connection_state: :authenticated}
+
+    # Reset backoff on successful auth (reconnection succeeded)
+    new_state =
+      if new_state.reconnect_state do
+        %{new_state | reconnect_state: Reconnect.reset(new_state.reconnect_state)}
+      else
+        new_state
+      end
+
     Handler.safe_call(state.handler, :handle_connect, [%{feed: state.feed}])
 
-    if state.initial_subscriptions do
-      sub_msg = Messages.subscribe(state.initial_subscriptions)
-      {:reply, {:text, sub_msg}, new_state}
-    else
-      {:ok, new_state}
+    # On reconnect, re-subscribe to full subscription state (not delta)
+    sub_params = Subscriptions.to_subscribe_params(state.subscriptions)
+
+    cond do
+      sub_params != [] ->
+        sub_msg = Messages.subscribe(sub_params)
+        {:reply, {:text, sub_msg}, new_state}
+
+      state.initial_subscriptions ->
+        sub_msg = Messages.subscribe(state.initial_subscriptions)
+        {:reply, {:text, sub_msg}, new_state}
+
+      true ->
+        {:ok, new_state}
     end
   end
 
@@ -290,10 +380,28 @@ defmodule AlpacaWebsocketClient.Connection do
     Logger.error("Alpaca error (#{code}): #{message}")
     Handler.safe_call(state.handler, :handle_error, [code, message])
 
-    if message in ["auth failed", "auth timeout"] do
-      {:close, {code, message}, %{state | connection_state: :disconnected}}
-    else
-      {:ok, state}
+    cond do
+      code == @connection_limit_code and message == "connection limit exceeded" ->
+        Logger.warning(
+          "Connection limit exceeded — another client is connected. Using longer backoff."
+        )
+
+        updated_reconnect =
+          if state.reconnect_state do
+            # Bump delay by adding extra attempts to force longer backoff
+            %{state.reconnect_state | attempt: state.reconnect_state.attempt + 3}
+          else
+            state.reconnect_state
+          end
+
+        {:close, {code, message},
+         %{state | connection_state: :disconnected, reconnect_state: updated_reconnect}}
+
+      message in ["auth failed", "auth timeout"] ->
+        {:close, {code, message}, %{state | connection_state: :disconnected}}
+
+      true ->
+        {:ok, state}
     end
   end
 
