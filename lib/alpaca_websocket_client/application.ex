@@ -1,20 +1,18 @@
 defmodule AlpacaWebsocketClient.Application do
-  # See https://hexdocs.pm/elixir/Application.html
-  # for more information on OTP Applications
   @moduledoc false
 
   use Application
 
   @impl true
   def start(_type, _args) do
-    children = [
-      # Starts a worker by calling: AlpacaWebsocketClient.Worker.start_link(arg)
-      # {AlpacaWebsocketClient.Worker, arg}
-    ]
+    children =
+      if Application.get_env(:alpaca_websocket_client, :start_supervisor, false) do
+        [{AlpacaWebsocketClient.Supervisor, name: AlpacaWebsocketClient.DefaultSupervisor}]
+      else
+        []
+      end
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
-    opts = [strategy: :one_for_one, name: AlpacaWebsocketClient.Supervisor]
+    opts = [strategy: :one_for_one, name: AlpacaWebsocketClient.AppSupervisor]
     Supervisor.start_link(children, opts)
   end
 end

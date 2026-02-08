@@ -6,7 +6,7 @@ defmodule AlpacaWebsocketClient do
   ## Quick Start
 
       defmodule MyApp.StockHandler do
-        @behaviour AlpacaWebsocketClient.Handler
+        use AlpacaWebsocketClient.Handler
 
         @impl true
         def handle_bar(bar) do
